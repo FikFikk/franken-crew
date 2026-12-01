@@ -19,7 +19,7 @@ Events drive the agents; the cron is only a safety net.
 
 1. Sentinel opens a P1/P2/POST_OOM incident and applies L1 reflexes. wa-bridge sends the first WhatsApp alert and posts `phase=TRIAGE` to the Kiro Crew webhook (`POST /api/hooks/agent`, `--crew-webhook-url`).
 2. `franken-conductor` (the only agent with `@kirocrew-core`) spawns `franken-sentry` (claim + triage), then `franken-architect` (`plan_submit`), then `franken-remediator` in `MODE=REQUEST_APPROVAL`, which asks wa-bridge for a native poll built from the stored plan.
-3. The human votes. wa-bridge mints one single-use Ed25519 token per step and posts `phase=EXECUTE`. The conductor spawns `franken-remediator` in `MODE=EXECUTE`, which runs each step with its own token and starts `verify_health`.
+3. The human votes. wa-bridge mints one single-use Ed25519 token per step and posts `phase=EXECUTE`. The conductor spawns `franken-remediator` in `MODE=EXECUTE`, which runs each step with its own token and starts `verify_health`. If nobody votes, wa-bridge re-pings once at half the poll window (`--poll-ttl`, 10 min by default) and, when the window closes, marks the incident `EXPIRED` and says so in WhatsApp. No L2 action runs, late votes are rejected, and L1 reflexes keep their own TTL.
 4. Sentinel observes the 120 s recovery window in the background (slope and projected Time-To-OOM), resolves or escalates, and writes the postmortem. wa-bridge sends the final report on `verification.completed`.
 5. `incident-sweep` (every 900 s) runs the conductor's `phase=SWEEP` to catch anything a missed webhook left in `DETECTED`/`REFLEX_APPLIED`.
 

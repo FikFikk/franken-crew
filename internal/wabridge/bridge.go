@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -87,7 +88,7 @@ type PollOptionBinding struct {
 type ApprovalDecision struct {
 	ApprovalID  string   `json:"approval_id"`
 	IncidentID  string   `json:"incident_id"`
-	Status      string   `json:"status"` // GRANTED, ROLLED_BACK, DENIED, EXPIRED
+	Status      string   `json:"status"` // GRANTED, ROLLED_BACK, DENIED, EXPIRED, atau PENDING (waktu tunggu habis, poll masih terbuka)
 	OptionID    string   `json:"option_id,omitempty"`
 	ChoiceLabel string   `json:"choice_label,omitempty"`
 	Token       string   `json:"token,omitempty"`
@@ -116,6 +117,15 @@ type PendingPoll struct {
 	OptionsByHash map[string]PollOptionBinding
 	DecisionCh    chan ApprovalDecision
 	Resolved      bool
+	// Reminded menandai pengingat paruh-TTL sudah dikirim (Requirement 7.4: re-ping sekali di menit ke-5)
+	Reminded bool
+	// Expired menandai poll ditutup karena melewati ExpiresAt tanpa suara
+	Expired bool
+
+	// Status penanganan kedaluwarsa di sisi Sentinel (dilindungi Bridge.mu): sedang diproses, selesai, jumlah percobaan
+	expiryBusy     bool
+	expiryDone     bool
+	expiryAttempts int
 }
 
 // Bridge menghubungkan stream SSE Sentinel, WhatsApp (via whatsmeow), token Ed25519, dan MCP `action_execute`.
@@ -150,6 +160,11 @@ const (
 	crewTriggerTimeout = 60 * time.Second
 	// maxDedupeEntries membatasi jumlah kunci dedupe yang diingat bridge.
 	maxDedupeEntries = 512
+	// pollDeadlineInterval adalah selang pengecekan pengingat dan kedaluwarsa poll persetujuan.
+	pollDeadlineInterval = 15 * time.Second
+	// maxPollExpiryAttempts membatasi percobaan menandai insiden EXPIRED saat Sentinel tidak bisa dihubungi
+	// (40 x 15 detik = 10 menit), setelah itu admin diberi tahu bahwa Sentinel tidak sempat diperbarui.
+	maxPollExpiryAttempts = 40
 )
 
 // New membuat instance Bridge baru setelah memvalidasi konfigurasi keamanan inti.
@@ -222,7 +237,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 	defer cancel()
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 
 	// Worker 1: konsumen stream SSE `/v1/events` dengan reconnect & Last-Event-ID
 	go func() {
@@ -258,6 +273,21 @@ func (b *Bridge) Run(ctx context.Context) error {
 	go func() {
 		defer wg.Done()
 		b.runHeartbeatLoop(runCtx)
+	}()
+
+	// Worker 3: pengingat dan kedaluwarsa poll persetujuan yang tidak dijawab
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(pollDeadlineInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-ticker.C:
+				b.CheckPollDeadlinesOnce(runCtx)
+			}
+		}
 	}()
 
 	<-runCtx.Done()
@@ -821,15 +851,12 @@ func (b *Bridge) authorizeEventSender(ctx context.Context, msgEvt *events.Messag
 
 func (b *Bridge) processPollSelection(ctx context.Context, poll *PendingPoll, choice PollOptionBinding, approverSender string) {
 	now := b.cfg.Clock().UTC()
-	if !poll.ExpiresAt.IsZero() && now.After(poll.ExpiresAt) {
-		b.resolvePoll(poll, ApprovalDecision{
-			ApprovalID: poll.ApprovalID,
-			IncidentID: poll.IncidentID,
-			Status:     "EXPIRED",
-			ResultMsg:  "Approval window exceeded TTL",
-			DecidedAt:  now,
-		})
-		_, _ = b.sendRateLimitedText(ctx, poll.IncidentID, b.targetJID, fmt.Sprintf("Poll %s (%s) expired.", poll.ShortCode, poll.IncidentID))
+	if pollDeadlinePassed(poll, now) {
+		// Suara terlambat tidak pernah dihitung. Bila poll belum ditutup pengecekan berkala, tutup sekarang;
+		// bila sudah, beri tahu pengirim bahwa suaranya tidak dihitung.
+		if !b.handlePollExpiry(ctx, poll) {
+			_, _ = b.sendRateLimitedText(ctx, poll.IncidentID, b.targetJID, FormatPollLateVote(poll.ShortCode, poll.IncidentID))
+		}
 		return
 	}
 
@@ -1117,17 +1144,161 @@ func (b *Bridge) AwaitDecision(ctx context.Context, approvalID string, timeout t
 		}
 		return dec, nil
 	case <-timer.C:
-		b.mu.Lock()
-		poll.Resolved = true
-		b.mu.Unlock()
+		now := b.cfg.Clock().UTC()
+		if pollDeadlinePassed(poll, now) {
+			// Poll sudah melewati batas waktunya: tutup sekarang (idempoten dengan pengecekan berkala)
+			b.handlePollExpiry(ctx, poll)
+			return ApprovalDecision{
+				ApprovalID: poll.ApprovalID,
+				IncidentID: poll.IncidentID,
+				Status:     "EXPIRED",
+				ResultMsg:  "approval window exceeded TTL",
+				DecidedAt:  now,
+			}, nil
+		}
+		// Hanya waktu tunggu pemanggil yang habis: poll tetap terbuka agar suara manusia masih bisa masuk
 		return ApprovalDecision{
 			ApprovalID: poll.ApprovalID,
 			IncidentID: poll.IncidentID,
-			Status:     "EXPIRED",
-			ResultMsg:  "approval wait timed out",
-			DecidedAt:  b.cfg.Clock().UTC(),
+			Status:     "PENDING",
+			ResultMsg:  fmt.Sprintf("no decision yet; poll %s stays open until %s UTC", poll.ShortCode, poll.ExpiresAt.UTC().Format("15:04:05")),
+			DecidedAt:  now,
 		}, nil
 	}
+}
+
+// pollDeadlinePassed bernilai true bila poll memiliki batas waktu dan waktu sekarang sudah mencapainya.
+func pollDeadlinePassed(poll *PendingPoll, now time.Time) bool {
+	return !poll.ExpiresAt.IsZero() && !now.Before(poll.ExpiresAt)
+}
+
+// CheckPollDeadlinesOnce mengirim pengingat sekali di paruh TTL poll yang belum dijawab, lalu menutup poll yang melewati
+// ExpiresAt tanpa suara dan memindahkan insidennya dari WAITING_APPROVAL ke EXPIRED (Requirement 7.4).
+// Kedaluwarsa tidak pernah menjalankan aksi L2; refleks L1 tetap berjalan sampai TTL-nya sendiri.
+func (b *Bridge) CheckPollDeadlinesOnce(ctx context.Context) {
+	now := b.cfg.Clock().UTC()
+	var remind, expire []*PendingPoll
+
+	b.mu.Lock()
+	for _, p := range b.pollsByID {
+		switch {
+		case p.ExpiresAt.IsZero():
+		case pollDeadlinePassed(p, now):
+			if (!p.Resolved || p.Expired) && !p.expiryDone && !p.expiryBusy {
+				expire = append(expire, p)
+			}
+		case !p.Resolved && !p.Reminded && !now.Before(p.CreatedAt.Add(p.ExpiresAt.Sub(p.CreatedAt)/2)):
+			p.Reminded = true
+			remind = append(remind, p)
+		}
+	}
+	b.mu.Unlock()
+
+	// Urutan deterministik agar pesan dan audit mudah diikuti
+	byCreated := func(a, c *PendingPoll) int { return a.CreatedAt.Compare(c.CreatedAt) }
+	slices.SortFunc(remind, byCreated)
+	slices.SortFunc(expire, byCreated)
+
+	for _, p := range remind {
+		b.sendPollNotice(ctx, p.IncidentID, "POLL_REMINDER", FormatPollReminder(p.ShortCode, p.IncidentID, p.ExpiresAt))
+	}
+	for _, p := range expire {
+		b.handlePollExpiry(ctx, p)
+	}
+}
+
+// handlePollExpiry menutup poll yang kedaluwarsa tanpa suara: mengirim keputusan EXPIRED ke penunggu, lalu memperbarui
+// insiden di Sentinel. Mengembalikan true bila panggilan ini yang menutup poll; false bila poll sudah ditutup sebelumnya,
+// sedang ditangani, atau sudah diputuskan lewat suara.
+func (b *Bridge) handlePollExpiry(ctx context.Context, poll *PendingPoll) bool {
+	b.mu.Lock()
+	if poll.expiryBusy || poll.expiryDone || (poll.Resolved && !poll.Expired) {
+		b.mu.Unlock()
+		return false
+	}
+	poll.expiryBusy = true
+	closedNow := !poll.Resolved
+	poll.Resolved = true
+	poll.Expired = true
+	b.mu.Unlock()
+
+	if closedNow {
+		b.resolvePoll(poll, ApprovalDecision{
+			ApprovalID: poll.ApprovalID,
+			IncidentID: poll.IncidentID,
+			Status:     "EXPIRED",
+			ResultMsg:  "approval window exceeded TTL",
+			DecidedAt:  b.cfg.Clock().UTC(),
+		})
+		b.audit("POLL_EXPIRED", fmt.Sprintf("incident=%s approval=%s", poll.IncidentID, poll.ApprovalID))
+	}
+
+	done := b.expireIncident(ctx, poll)
+
+	b.mu.Lock()
+	poll.expiryBusy = false
+	poll.expiryDone = done
+	b.mu.Unlock()
+	return closedNow
+}
+
+// expireIncident memindahkan insiden poll yang kedaluwarsa ke EXPIRED dan memberi tahu admin. Mengembalikan false bila
+// Sentinel belum bisa dihubungi sehingga pengecekan berikutnya perlu mencoba lagi.
+func (b *Bridge) expireIncident(ctx context.Context, poll *PendingPoll) bool {
+	window := poll.ExpiresAt.Sub(poll.CreatedAt)
+
+	incOut, err := b.cfg.Sentinel.IncidentGet(ctx, poll.IncidentID)
+	if err == nil && incOut == nil {
+		err = errors.New("sentinel returned nil incident")
+	}
+	if err == nil {
+		st := incOut.Incident.State
+		switch {
+		case st == incident.StateWaitingApproval:
+			_, err = b.cfg.Sentinel.IncidentTransition(ctx, mcpserver.IncidentTransitionInput{
+				IncidentID: poll.IncidentID,
+				To:         string(incident.StateExpired),
+				Reason:     FormatPollExpiredReason(poll.ApprovalID, window),
+				Actor:      "wa-bridge",
+			})
+			if err == nil {
+				b.sendPollNotice(ctx, poll.IncidentID, "POLL_EXPIRED_NOTICE", FormatPollExpired(poll.ShortCode, poll.IncidentID, window, true))
+				return true
+			}
+		case isTerminalIncidentState(st):
+			// Insiden sudah ditutup lebih dulu (mis. pulih sendiri atau dieskalasi); tidak perlu pesan tambahan
+			b.audit("POLL_EXPIRED_INCIDENT_CLOSED", fmt.Sprintf("incident=%s state=%s", poll.IncidentID, st))
+			return true
+		default:
+			// Insiden sudah keluar dari WAITING_APPROVAL lewat jalur lain; hanya poll ini yang ditutup
+			b.sendPollNotice(ctx, poll.IncidentID, "POLL_EXPIRED_NOTICE", FormatPollExpired(poll.ShortCode, poll.IncidentID, window, false))
+			return true
+		}
+	}
+
+	b.mu.Lock()
+	poll.expiryAttempts++
+	attempts := poll.expiryAttempts
+	b.mu.Unlock()
+	if attempts == 1 {
+		b.audit("POLL_EXPIRY_SENTINEL_ERROR", fmt.Sprintf("incident=%s err=%v", poll.IncidentID, err))
+	}
+	if attempts < maxPollExpiryAttempts {
+		return false
+	}
+	b.audit("POLL_EXPIRY_GAVE_UP", fmt.Sprintf("incident=%s attempts=%d err=%v", poll.IncidentID, attempts, err))
+	b.sendPollNotice(ctx, poll.IncidentID, "POLL_EXPIRED_NOTICE",
+		FormatPollExpired(poll.ShortCode, poll.IncidentID, window, false)+" Sentinel could not be updated: "+redact.String(err.Error()))
+	return true
+}
+
+// sendPollNotice mengirim pesan poll yang terkena batas laju per insiden dan mencatat hasilnya di audit.
+func (b *Bridge) sendPollNotice(ctx context.Context, incidentID, kind, text string) {
+	if _, err := b.sendRateLimitedText(ctx, incidentID, b.targetJID, text); err != nil {
+		b.audit(kind+"_ERROR", fmt.Sprintf("incident=%s err=%v", incidentID, err))
+		return
+	}
+	b.audit(kind+"_SENT", fmt.Sprintf("incident=%s", incidentID))
 }
 
 func (b *Bridge) findPollByCodeOrSoleActive(codeOrInc string) *PendingPoll {

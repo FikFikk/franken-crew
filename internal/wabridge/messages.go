@@ -3,6 +3,7 @@ package wabridge
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/FikFikk/franken-crew/internal/mcpserver"
 	"github.com/FikFikk/franken-crew/internal/policy"
@@ -30,6 +31,40 @@ func FormatPollTitle(shortCode, incidentID, planHash string) string {
 // FormatPollSentReason menyusun alasan transisi WAITING_APPROVAL yang dicatat bridge saat poll terkirim.
 func FormatPollSentReason(approvalID, planHash string) string {
 	return fmt.Sprintf("WhatsApp approval poll %s sent for plan %s", approvalID, policy.ShortPlanHash(planHash))
+}
+
+// FormatPollReminder menyusun pengingat sekali di paruh TTL poll yang belum dijawab (Requirement 7.4).
+func FormatPollReminder(shortCode, incidentID string, expiresAt time.Time) string {
+	return fmt.Sprintf("Reminder: poll %s for *%s* still needs a vote. It closes at %s UTC, and nothing irreversible runs without one.",
+		shortCode, incidentID, expiresAt.UTC().Format("15:04"))
+}
+
+// FormatPollExpired menyusun pesan saat poll ditutup tanpa suara; incidentExpired menandai insiden sudah dipindah ke EXPIRED.
+func FormatPollExpired(shortCode, incidentID string, window time.Duration, incidentExpired bool) string {
+	if incidentExpired {
+		return fmt.Sprintf("No vote on poll %s for *%s* within %s. Incident marked EXPIRED: no L2 action was run, and L1 reflexes stay until their TTL.",
+			shortCode, incidentID, formatWindow(window))
+	}
+	return fmt.Sprintf("No vote on poll %s for *%s* within %s. The poll is closed and no L2 action was run from it.",
+		shortCode, incidentID, formatWindow(window))
+}
+
+// FormatPollExpiredReason menyusun alasan transisi WAITING_APPROVAL -> EXPIRED yang dicatat bridge di Sentinel.
+func FormatPollExpiredReason(approvalID string, window time.Duration) string {
+	return fmt.Sprintf("WhatsApp approval poll %s expired without a vote after %s", approvalID, formatWindow(window))
+}
+
+// FormatPollLateVote menyusun balasan untuk suara yang tiba setelah poll ditutup.
+func FormatPollLateVote(shortCode, incidentID string) string {
+	return fmt.Sprintf("Poll %s (%s) has expired; this vote was not counted.", shortCode, incidentID)
+}
+
+// formatWindow menampilkan durasi bulat dalam menit ("10 min"), selain itu dalam format Go yang dibulatkan ke detik.
+func formatWindow(d time.Duration) string {
+	if d > 0 && d%time.Minute == 0 {
+		return fmt.Sprintf("%d min", int(d/time.Minute))
+	}
+	return d.Round(time.Second).String()
 }
 
 // FormatApprovalSummary menyusun pesan konfirmasi setelah vote disetujui dan token per langkah dicetak.

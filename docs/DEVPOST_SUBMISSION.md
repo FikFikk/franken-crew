@@ -93,6 +93,8 @@ postmortem:
    L3 actions, protected units and PID 1 refused, and every target inside the incident's own cgroup.
 5. **Ask.** wa-bridge posts a WhatsApp poll to allowlisted admins. A vote mints one single-use Ed25519 token
    per plan step, bound to the incident, the plan hash, the action, and the approver (`internal/approval`).
+   Silence never counts as consent: with no vote, wa-bridge re-pings once at half the 10-minute window, then
+   marks the incident `EXPIRED` without running any L2 action, while the L1 reflex keeps its own TTL.
 6. **Act and verify.** The Sentinel checks each token, consumes its nonce, runs the step through systemd, and
    then watches PSI and the memory trend for a 120-second forward window. It resolves the incident or
    escalates it to a human.
