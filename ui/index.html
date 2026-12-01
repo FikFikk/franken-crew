@@ -76,9 +76,9 @@
               <a class="btn quiet" href="https://github.com/FikFikk/franken-crew" target="_blank" rel="noopener">View Source on GitHub</a>
             </div>
 
-            <ul class="hero-specs" aria-label="Verified system guarantees">
-              <li>8.8-80 ms Real Reflex</li>
-              <li>&lt;= 32 MiB Sentinel RAM</li>
+            <ul class="hero-specs" aria-label="System guarantees backed by tests and unit files">
+              <li>1-2 ms in-process reflex</li>
+              <li>48 MiB hard memory cap</li>
               <li>Ed25519 Single-Use JTI</li>
               <li>Zero Raw Shell (L3 Blocked)</li>
             </ul>
@@ -87,7 +87,7 @@
           <div class="hero-console">
             <div class="console-brandbar">
               <img src="./assets/logo-lockup.webp" alt="FrankenCrew Resilient System and Auto Monitor" class="hero-lockup-img" width="210" height="70" fetchpriority="high">
-              <span class="console-mode-tag">Live Telemetry Preview</span>
+              <span class="console-mode-tag">Latest Replay Preview</span>
             </div>
 
             <aside class="teaser" id="teaser" data-ui-state="loading" aria-label="Latest replayed incident">
@@ -212,7 +212,7 @@ sudo systemctl enable --now franken.slice franken-sentinel.service franken-bridg
                 <code class="spine-pkg">franken sentinel serve · internal/sentinel · internal/reflex</code>
               </div>
               <h3>Go Kernel Sentinel &amp; MCP Server</h3>
-              <p>Polls <code>/proc/pressure/memory</code>, cgroup v2 <code>memory.events</code>, and journald at <code>100 ms-1 Hz</code> with linear 60 s TTO forecasting.</p>
+              <p>Samples <code>/proc/pressure/memory</code>, cgroup v2 <code>memory.current</code> and <code>memory.events</code>, and journald at 1 Hz, wakes early on PSI triggers and <code>inotify</code> events, and projects time to OOM from a time-aware EWMA slope.</p>
               <ul class="spine-points">
                 <li>Applies one reversible L1 reflex inside 250 ms: bounded <code>200 ms</code> <code>cgroup_reclaim</code> with in-flight deduplication, or runtime <code>MemoryHigh</code> throttle with TTL auto-rollback.</li>
                 <li>Reconciles vanished transient <code>*.service</code> units every tick and captures single-process OOM kills via <code>memory.events</code>.</li>
@@ -256,28 +256,29 @@ sudo systemctl enable --now franken.slice franken-sentinel.service franken-bridg
               <p>Single owner of the <code>whatsmeow</code> SQLite session; syncs node identity dynamically from Sentinel health and SSE streams.</p>
               <ul class="spine-points">
                 <li>Delivers redacted alerts under 2 s and builds Native Poll options strictly from validated plan labels with deterministic short-code fallback.</li>
-                <li>Mints single-use per-step Ed25519 tokens bound to <code>plan_hash + step_id + action + target</code> with mode-<code>0600</code> private key isolation.</li>
+                <li>Mints single-use per-step Ed25519 tokens bound to the incident, <code>plan_hash</code>, option, step, action, and approver, with a mode-<code>0600</code> private key.</li>
+                <li>Silence is never consent: with no vote, it re-pings once at +5 min and marks the incident <code>EXPIRED</code> at +10 min. No L2 action runs, late votes are rejected, and L1 reflexes keep their own TTL.</li>
                 <li>Observes a 120 s forward <code>verify_health</code> window and runs a <code>15 s x 3</code> heartbeat watcher before restoring L1 limits and writing postmortems.</li>
               </ul>
             </article>
           </div>
         </div>
 
-        <div id="architecture" class="bench-ledger" role="region" aria-label="Measured Linux hardware benchmarks">
+        <div id="architecture" class="bench-ledger" role="region" aria-label="Engine figures from the test suite and the systemd units">
           <div class="bench-cell">
-            <span class="bench-val cyan">8.8-31 ms</span>
-            <span class="bench-label">Observed <code>cgroup_reclaim</code></span>
-            <span class="bench-sub">Measured on real Linux cgroups v2 within the 250 ms L1 budget</span>
+            <span class="bench-val cyan">1-2 ms</span>
+            <span class="bench-label">In-process L1 reflex</span>
+            <span class="bench-sub">Sample to applied reflex across 20/20 chaos runs, against the 250 ms budget of Requirement 3.1</span>
           </div>
           <div class="bench-cell">
-            <span class="bench-val">22-80 ms</span>
-            <span class="bench-label">Observed <code>cgroup_throttle</code></span>
-            <span class="bench-sub">Runtime <code>MemoryHigh</code> bump + automatic TTL rollback verified live</span>
+            <span class="bench-val">&lt;= 25%</span>
+            <span class="bench-label">Bounded <code>cgroup_reclaim</code></span>
+            <span class="bench-sub">At most 25% of <code>memory.current</code> per write, with a TTL rollback row in SQLite</span>
           </div>
           <div class="bench-cell">
-            <span class="bench-val cyan">~22-28 MiB</span>
-            <span class="bench-label">Sentinel RSS Memory</span>
-            <span class="bench-sub">Stays within the &lt;= 32 MiB Raspberry Pi &amp; micro-VPS target</span>
+            <span class="bench-val cyan">48 MiB</span>
+            <span class="bench-label">Hard memory cap</span>
+            <span class="bench-sub"><code>MemoryMax=48M</code> on the Sentinel and bridge units; resident target &lt;= 32 MiB</span>
           </div>
           <div class="bench-cell">
             <span class="bench-val">120 s</span>
@@ -355,22 +356,22 @@ sudo systemctl enable --now franken.slice franken-sentinel.service franken-bridg
           </table>
         </div>
 
-        <dl class="invariants-list" aria-label="Formal safety invariants P1 to P4">
+        <dl class="invariants-list" aria-label="Correctness properties P1 to P4 from the spec, each a property-based test">
           <div>
-            <dt>P1 · Latency Bound</dt>
-            <dd>L1 reflexes complete within the 250 ms SLA without blocking goroutines on slow disk or swap reclaim.</dd>
+            <dt>P1 · No forbidden plan validates</dt>
+            <dd>No plan with an L3 action or a protected target (PID 1, <code>ssh</code>/<code>sshd</code>, <code>tailscaled</code>, Sentinel, <code>franken-bridge</code>) ever passes <code>plan_submit</code>. <code>TestPolicy_Property_P1_NoL3OrProtectedTargetEverValidates</code></dd>
           </div>
           <div>
-            <dt>P2 · Replay Immunity</dt>
-            <dd>Every Ed25519 token is single-use via atomic SQLite JTI consumption, step-bound, and TTL-expired.</dd>
+            <dt>P2 · A token for plan X never runs plan Y</dt>
+            <dd>Change one byte of the plan, the action, or the incident and the Ed25519 step token is refused; each nonce works once. <code>TestApproval_Property_P2_TokenForPlanXNeverAuthorizesPlanY</code></dd>
           </div>
           <div>
-            <dt>P3 · Protected Targets</dt>
-            <dd>PID 1, <code>ssh</code>/<code>sshd</code>, <code>systemd-journald</code>, <code>tailscaled</code>, Sentinel, and <code>franken-bridge</code> remain untouchable.</dd>
+            <dt>P3 · Every reflex rolls back exactly once</dt>
+            <dd>Each applied L1 action is undone once, on TTL or resolution, even across a Sentinel restart. <code>TestReflex_Property_P3_AppliedActionRolledBackExactlyOnce</code></dd>
           </div>
           <div>
-            <dt>P4 · L1 Reversibility</dt>
-            <dd>Each L1 throttle persists the prior <code>MemoryHigh</code> setting and restores it automatically with retry backoff.</dd>
+            <dt>P4 · A throttle never squeezes below usage</dt>
+            <dd>A reflex <code>MemoryHigh</code> is always at least <code>memory.current</code> at apply time. <code>TestReflex_Property_P4_MemoryHighAlwaysGECurrentUsage</code></dd>
           </div>
         </dl>
       </div>
@@ -469,7 +470,7 @@ sudo systemctl enable --now franken.slice franken-sentinel.service franken-bridg
         <img src="./assets/logo-icon.webp" width="28" height="28" alt="" aria-hidden="true">
         <p><strong>FrankenCrew</strong> · Resilient System &amp; Auto Monitor · <a href="https://github.com/FikFikk/franken-crew/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a> · Kiroween 2026</p>
       </div>
-      <p class="disclosure">Unless a replay is labelled <em>Recording</em>, the interactive replay dataset in the Graveyard comes from <code>franken lab simulate</code>: the real detector, reflex engine, policy, Ed25519 approval verifier, and postmortem generator driven against an in-memory cgroup and fake systemd. Hardware benchmark callouts come from live Ubuntu Linux 7.0 stress tests with real Sentinel and WhatsApp integration.</p>
+      <p class="disclosure">Unless a replay is labelled <em>Recording</em>, the interactive replay dataset in the Graveyard comes from <code>franken lab simulate</code>: the real detector, reflex engine, policy, Ed25519 approval verifier, and postmortem generator driven against an in-memory cgroup and fake systemd. Engine figures come from the chaos suite (<code>franken chaos run --runs 20</code>), the property tests, and the systemd units in the repository; reflex times are in-process Go and SQLite time, not kernel-to-reflex latency on hardware.</p>
     </div>
   </footer>
 </body>
