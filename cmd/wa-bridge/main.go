@@ -614,7 +614,7 @@ func (p *remoteBridgeProxy) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "wa_await_decision",
-		Description: "Wait for allowlisted admin vote/reply and return GRANTED (with single-use Ed25519 token), ROLLED_BACK, DENIED, or EXPIRED.",
+		Description: "Wait for allowlisted admin vote/reply and return GRANTED (with single-use Ed25519 token), ROLLED_BACK, DENIED, EXPIRED, or PENDING when the wait times out while the poll is still open.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in wabridge.WAAwaitDecisionInput) (*mcp.CallToolResult, wabridge.ApprovalDecision, error) {
 		var out wabridge.ApprovalDecision
 		err := p.callTool(ctx, "wa_await_decision", in, &out)
